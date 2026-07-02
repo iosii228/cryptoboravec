@@ -122,6 +122,15 @@ class HyperliquidWalletTracker:
             self.log(f"❌ Ошибка при получении fills [{self.wallet_name[:20]}]: {e}")
             return []
 
+    def get_frontend_open_orders_http(self):
+        try:
+            payload = {"type": "frontendOpenOrders", "user": self.wallet_address}
+            response = requests.post(self.api_base, json=payload, timeout=10)
+            return response.json() if response.status_code == 200 else []
+        except Exception as e:
+            self.log(f"❌ Ошибка при получении open orders [{self.wallet_name[:20]}]: {e}")
+            return []
+
     def parse_fill(self, fill):
         try:
             direction = fill.get('dir', '')
@@ -156,17 +165,15 @@ class HyperliquidWalletTracker:
             self.log(f"❌ Ошибка парсинга fill: {e}")
             return None
 
-    def parse_order(self, order):
-        """Парсинг лимитного ордера"""
+    def parse_order(self, order_info, reduce_only=False):
+        """Парсинг лимитного ордера из WsBasicOrder"""
         try:
-            coin = order.get('coin', 'UNKNOWN')
-            side = order.get('side', '')  # B или A
-            reduce_only = order.get('reduceOnly', False)
-            limit_px = float(order.get('limitPx', 0))
-            sz = float(order.get('sz', 0))
-            oid = order.get('oid', 0)
+            coin = order_info.get('coin', 'UNKNOWN')
+            side = order_info.get('side', '')  # B или A
+            limit_px = float(order_info.get('limitPx', 0))
+            sz = float(order_info.get('sz', 0))
+            oid = order_info.get('oid', 0)
 
-            # Определение направления по таблице
             if side == 'B' and not reduce_only:
                 position_type = 'LONG'
                 action = 'OPEN'
@@ -184,7 +191,7 @@ class HyperliquidWalletTracker:
                 action = 'UNKNOWN'
 
             return {
-                'emoji': '🟡',  # Желтый для лимитных ордеров
+                'emoji': '🟡',
                 'position_type': position_type,
                 'action': action,
                 'coin': coin,
@@ -268,6 +275,13 @@ class HyperliquidWalletTracker:
                 self.processed_fills.add(fill_hash)
         self.log(f"✅ [{self.wallet_name[:30]}] Загружено {len(initial_fills)} fills")
 
+        initial_orders = self.get_frontend_open_orders_http()
+        for order in initial_orders:
+            oid = order.get('oid', 0)
+            if oid:
+                self.processed_orders.add(oid)
+        self.log(f"✅ [{self.wallet_name[:30]}] Загружено {len(initial_orders)} open orders")
+
     async def handle_message(self, message):
         try:
             self.message_count += 1
@@ -318,52 +332,62 @@ class HyperliquidWalletTracker:
                             self.stats['last_activity'] = datetime.now(timezone.utc).timestamp()
 
             elif channel == 'orderUpdates':
-                # Обработка обновлений ордеров
-                orders = data.get('data', [])
-                if not isinstance(orders, list):
-                    orders = [orders] if orders else []
+                # WsOrder[]: каждый элемент имеет { order: WsBasicOrder, status, statusTimestamp }
+                order_updates = data.get('data', [])
+                if not isinstance(order_updates, list):
+                    order_updates = [order_updates] if order_updates else []
 
-                for order in orders:
-                    # Проверяем статус и тип ордера
-                    status = order.get('status', '')
-                    order_type = order.get('orderType', '')
+                for order_update in order_updates:
+                    status = order_update.get('status', '')
+                    order_info = order_update.get('order', {})
 
-                    # Нас интересуют только новые лимитные ордера
-                    if status == 'open' and 'Limit' in order_type:
-                        oid = order.get('oid', 0)
-                        coin = order.get('coin', '')
+                    # Все ордера со статусом 'open' — это лимитные (рыночные исполняются сразу)
+                    if status != 'open':
+                        continue
 
-                        # Дедупликация по oid
-                        if oid in self.processed_orders:
-                            continue
+                    oid = order_info.get('oid', 0)
+                    coin = order_info.get('coin', '')
 
-                        # Фильтры
-                        if self.should_ignore_coin(coin):
-                            self.stats['ignored_by_filter'] += 1
+                    if oid in self.processed_orders:
+                        continue
+
+                    if self.should_ignore_coin(coin):
+                        self.stats['ignored_by_filter'] += 1
+                        self.processed_orders.add(oid)
+                        continue
+
+                    if self.is_coin_on_cooldown(coin):
+                        self.stats['ignored_by_cooldown'] += 1
+                        self.processed_orders.add(oid)
+                        continue
+
+                    # Получаем reduceOnly через frontendOpenOrders HTTP API
+                    reduce_only = False
+                    try:
+                        frontend_orders = self.get_frontend_open_orders_http()
+                        for fo in frontend_orders:
+                            if fo.get('oid') == oid:
+                                reduce_only = fo.get('reduceOnly', False)
+                                break
+                    except Exception:
+                        pass
+
+                    order_data = self.parse_order(order_info, reduce_only)
+                    if order_data:
+                        if order_data['value'] < MIN_TRADE_VALUE:
+                            self.stats['ignored_by_min_value'] += 1
                             self.processed_orders.add(oid)
                             continue
 
-                        if self.is_coin_on_cooldown(coin):
-                            self.stats['ignored_by_cooldown'] += 1
-                            self.processed_orders.add(oid)
-                            continue
+                        self.log(f"📋 [{self.wallet_name[:20]}] Новый лимитный ордер: {order_data['coin']} "
+                                 f"{order_data['action']} {order_data['position_type']}")
 
-                        order_data = self.parse_order(order)
-                        if order_data:
-                            if order_data['value'] < MIN_TRADE_VALUE:
-                                self.stats['ignored_by_min_value'] += 1
-                                self.processed_orders.add(oid)
-                                continue
-
-                            self.log(f"📋 [{self.wallet_name[:20]}] Новый лимитный ордер: {order_data['coin']} "
-                                     f"{order_data['action']} {order_data['position_type']}")
-
-                            msg = self.format_order_notification(order_data)
-                            self.send_notification(msg, coin=coin)
-                            self.processed_orders.add(oid)
-                            self.stats['total_orders'] += 1
-                            self.stats['sent_notifications'] += 1
-                            self.stats['last_activity'] = datetime.now(timezone.utc).timestamp()
+                        msg = self.format_order_notification(order_data)
+                        self.send_notification(msg, coin=coin)
+                        self.processed_orders.add(oid)
+                        self.stats['total_orders'] += 1
+                        self.stats['sent_notifications'] += 1
+                        self.stats['last_activity'] = datetime.now(timezone.utc).timestamp()
 
         except json.JSONDecodeError as e:
             self.log(f"❌ JSON Error [{self.wallet_name[:20]}]: {e}")
